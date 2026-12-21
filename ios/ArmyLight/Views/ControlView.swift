@@ -2,11 +2,8 @@
 //  ControlView.swift
 //  ARMY Light
 //
-//  The main control surface — matches the macOS panel design (Claude Design
-//  handoff): premium dark shell, glowing hero wand, a 3x7 color grid whose top
-//  row is the seven members in their signature colors with initials, grouped
-//  effects (Ambient / High energy), and a brightness slider. Colors are sent
-//  LED-true (`.ledTrue`) so the wand shows pure hues, not screen pastels.
+//  The iOS control surface combines a lightstick preview, a 3x7 color grid,
+//  grouped effects and a brightness slider. The wand receives LED-true colors.
 //
 
 import SwiftUI

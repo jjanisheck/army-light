@@ -7,27 +7,26 @@ discovery tools for confirming or extending device support.
 
 ## Architecture
 
-A single Python package, `army_light/`, run as two threads bridged by
-`asyncio.run_coroutine_threadsafe`:
+The Mac app separates drawing and previews from Bluetooth operations.
 
-- **Main / AppKit thread** runs the `rumps` menu-bar UI (`app.py`). AppKit owns
-  the main runloop, so nothing blocking may run here. A `rumps.Timer` polls the
-  controller's status into the menu — no cross-thread UI calls.
-- **Background thread** runs `WandController`'s private `asyncio` loop
-  (`controller.py`), where all `bleak` BLE work happens.
+- **Main thread** — AppKit runs the menu-bar heart and floating panel through
+  PyObjC. An `NSTimer` refreshes connection status once a second. Hovering runs
+  a local copy of the effect generator and draws the result on the button and
+  globe. It sends no Bluetooth commands.
+- **Controller thread** — `WandController` runs a private `asyncio` loop for
+  `bleak`. The panel schedules commands with `asyncio.run_coroutine_threadsafe`.
+  An `asyncio.Lock` serializes writes. The controller records successful color
+  and fade writes so the panel can animate playback without polling the wand.
+- **Optional HTTP server** — The localhost remote passes commands to the same
+  controller. Set `control_port` to `0` to disable it.
 
-```
-[menu click] --run_coroutine_threadsafe--> [asyncio loop] --bleak--> [wand]
-  main thread                               background thread          BLE
-```
-
-**Connection model.** The wand idle-disconnects, so there is no persistent link.
-Each color write resolves the wand (preferring the advertised **service UUID**,
-falling back to a name substring), connects if needed, writes, and drops the
-client on failure so the next click reconnects. An `asyncio.Lock` serializes
-writes so overlapping clicks can't race the connection. On connect the controller
-optionally subscribes to notifications and sends a white "wake" packet, mimicking
-the official app for link stability.
+**Connection lifecycle** — The controller looks for the configured service
+UUID, then falls back to a name match. The panel shows **CONNECTING** through
+the scan, initial color write, V4 session restart and reconnect. Once the
+persistent link is ready, the button turns green and reads **CONNECTED**.
+A disconnect callback clears the status for the current client. The next
+write can reconnect. Clicking the connection button explicitly drops the
+link, clears the cached address and starts a fresh scan.
 
 **Module map**
 
@@ -35,11 +34,15 @@ the official app for link stability.
 |---|---|
 | `config.py` | `Settings` dataclass + JSON persistence; macOS file locations |
 | `packets.py` | Pluggable packet-format registry + non-color query packets |
-| `palette.py` | Menu colors + `parse_color()` |
+| `palette.py` | Named remote colors and `parse_color()` |
 | `controller.py` | BLE link: resolve / connect / write / reconnect |
 | `discovery.py` | `scan` / `inspect` / `probe` / `monitor` |
 | `cli.py` | argparse dispatch (app vs. discovery subcommands) |
-| `app.py` | rumps menu-bar UI |
+| `app.py` | Menu-bar heart, panel actions, color presets and playback |
+| `panel_views.py` | AppKit drawing for the lightstick, portraits, picker and controls |
+| `effects.py` | Effect generators and fade interpolation |
+| `preview.py` | Local hover playback and slower Strobe preview |
+| `server.py` | Local HTTP controls for Shortcuts and Stream Deck |
 
 ---
 
@@ -109,8 +112,8 @@ army-light scan
 ```
 
 A Ver. 4 shows up as `BTS_V4 LS` (it advertises no service UUIDs). Note the
-address — on macOS it's a per-Mac CoreBluetooth UUID, not a hardware MAC, so the
-app re-resolves by name/service at runtime rather than caching it.
+address for the next step. macOS supplies a per-Mac CoreBluetooth UUID.
+The app reuses it for the current session and scans again on a manual reconnect.
 
 **2. Inspect** — list characteristics:
 
