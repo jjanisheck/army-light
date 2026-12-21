@@ -142,10 +142,11 @@ def test_glow_cycle_changes_hue_at_the_dim_point():
 
 
 def test_registry_labels_and_arity():
-    # The menu builds itself from this registry. arity = colors the effect takes.
+    # Includes legacy names used by Shortcuts and Stream Deck.
     expected = {"Blink": 1, "Breath": 1, "Strobe": 1, "Duo Fade": 2,
                 "Color Cycle": 0, "Rainbow": 0, "Glow Cycle": 0,
-                "Candle": 0, "Party": 0, "Jungle": 0, "Ice": 0}
+                "Candle": 0, "Party": 0, "Jungle": 0, "Ice": 0,
+                "Pulse": 1, "Flicker": 1, "Aurora": 0}
     assert {label: e.arity for label, e in effects.EFFECTS.items()} == expected
 
 
@@ -157,3 +158,40 @@ def test_registry_factories_produce_steps():
         assert all(0 <= c <= 255 for c in rgb)
         assert 0 <= transition <= 255
         assert delay > 0
+
+
+
+def test_selected_color_modes_change_only_intensity():
+    for rgb in [(80, 0, 255), (255, 151, 0), (0, 255, 99), (255, 255, 255), (32, 32, 32)]:
+        for label in ("Breath", "Pulse", "Flicker", "Blink", "Strobe"):
+            steps = take(effects.EFFECTS[label].steps(rgb), 16)
+            assert any(c == rgb for c, _, _ in steps)
+            assert len({max(c) for c, _, _ in steps}) > 1
+            for c, fade, duration in steps:
+                factor = max(c) / max(rgb)
+                assert 0 <= factor <= 1
+                assert all(abs(actual - expected * factor) <= 1 for actual, expected in zip(c, rgb))
+                assert duration >= fade / 100
+
+
+def test_pulse_has_two_peaks_and_a_long_rest():
+    beat = take(effects.pulse((255, 0, 0)), 4)
+    levels = [color[0] for color, _, _ in beat]
+    assert levels[0] > levels[2] > levels[1] > levels[3] > 0
+    assert beat[-1][2] > sum(step[2] for step in beat[:3])
+
+
+def test_aurora_sweeps_from_green_to_violet_and_back_through_teal():
+    steps = take(effects.aurora(), 12)
+    assert steps[:6] == steps[6:]
+    assert all(0.8 <= fade / 100 <= duration for _, fade, duration in steps)
+    assert any(g > 200 and r < 50 for (r, g, _), _, _ in steps)
+    assert any(b > 200 and r > 160 for (r, _, b), _, _ in steps)
+    assert any(max(rgb) < 100 for rgb, _, _ in steps)
+
+def test_flicker_follows_candle_intensity_and_timing(monkeypatch):
+    flame = [((224, 94, 0), 9, 0.14), ((112, 28, 0), 19, 0.24), ((255, 156, 12), 8, 0.20)]
+    monkeypatch.setattr(effects, "candle", lambda: iter(flame))
+    assert list(effects.flicker((0, 128, 255))) == [
+        ((0, 112, 224), 9, 0.14), ((0, 56, 112), 19, 0.24), ((0, 128, 255), 8, 0.20)
+    ]

@@ -5,11 +5,7 @@ click colors and effects (and while other apps have focus), until you click the
 icon again. Built directly on AppKit via PyObjC (a rumps dependency, so nothing
 new) because NSMenu always self-dismisses on click — a panel doesn't.
 
-Visual design implemented from the Claude Design handoff (tasks/ bundle,
-2026-06-04): premium dark popover, glowing hero wand, a 3x7 color grid whose
-top row is the seven members in their signature colors with initials, grouped
-effects, and a glowing brightness slider. Original fan design — intentionally
-not the official ARMY BOMB branding.
+The wand previews colors and effects locally until the user commits a pick.
 
 Threading model is unchanged: all clicks hand work to WandController's
 background asyncio loop; an NSTimer polls controller state back into the panel.
@@ -20,91 +16,101 @@ from __future__ import annotations
 import colorsys
 import logging
 import subprocess
+import sys
+import time
 
 import objc
 from AppKit import (
     NSApplication,
     NSBackingStoreBuffered,
-    NSBezierPath,
-    NSButton,
     NSColor,
+    NSEventMaskLeftMouseUp,
+    NSEventMaskRightMouseUp,
+    NSEventModifierFlagControl,
+    NSEventTypeRightMouseUp,
     NSFloatingWindowLevel,
     NSFont,
     NSFontAttributeName,
     NSForegroundColorAttributeName,
-    NSGradient,
     NSMakeRect,
+    NSMenu,
+    NSMenuItem,
     NSMutableParagraphStyle,
     NSPanel,
     NSParagraphStyleAttributeName,
-    NSSlider,
+    NSScreen,
+    NSScrollView,
     NSStatusBar,
     NSTextField,
     NSVariableStatusItemLength,
-    NSView,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowStyleMaskBorderless,
     NSWindowStyleMaskNonactivatingPanel,
+    NSWorkspace,
 )
 from Foundation import NSAttributedString, NSObject, NSTimer
 
 from . import APP_NAME, config
 from .controller import WandController
-from .effects import EFFECTS
+from .panel_views import (
+    TIP,
+    WHITE,
+    BrightnessSlider,
+    ColorButton,
+    ColorWheel,
+    ConnectButton,
+    EffectButton,
+    FlatButton,
+    PanelBackground,
+    PortraitButton,
+    PortraitStage,
+    WandView,
+    symbol,
+)
+from .panel_views import (
+    color as _ns,
+)
+from .preview import Preview
 
 log = logging.getLogger(__name__)
 
-# Menu-bar icon: a purple heart — solid when the light is on, outline when off.
-HEART_SOLID = "♥"
-HEART_OUTLINE = "♡"
-HEART_PURPLE = (154, 108, 255)
+WIDTH = 428
+PAD = 13
+ACCENT = (200, 155, 255)
+GREEN = (69, 224, 138)  # connection dot ok
+RED = (255, 97, 97)  # connection dot off
 
+# Display order also matches the README gallery and portrait filenames.
+COLOR_PRESETS = {
+    "Blue": (43, 127, 255),
+    "Pink": (255, 143, 200),
+    "Black": (27, 27, 32),
+    "Red": (255, 59, 59),
+    "Yellow": (255, 200, 61),
+    "Green": (54, 200, 113),
+    "Purple": (154, 108, 255),
+}
 
-def _heart(solid):
-    return _attr(HEART_SOLID if solid else HEART_OUTLINE, 15, _ns(HEART_PURPLE))
+# Keep the remote's existing /effect/color-cycle name.
+TILE_TITLES = {"Color Cycle": "Cycle"}
+COLOR_MODES = {
+    "Solid": "paintpalette",
+    "Breath": "waveform.path",
+    "Pulse": "waveform.path.ecg",
+    "Flicker": "flame",
+    "Blink": "light.beacon.max",
+    "Strobe": "bolt.fill",
+}
+THEMES = {
+    "Candle": ("flame.fill", (255, 160, 55)),
+    "Ice": ("snowflake", (129, 218, 255)),
+    "Color Cycle": ("circle.hexagongrid", (255, 125, 237)),
+    "Aurora": ("water.waves", (98, 255, 213)),
+    "Party": ("party.popper.fill", (255, 213, 83)),
+    "Jungle": ("leaf.fill", (111, 231, 94)),
+}
 
-# ---- design tokens (from the handoff's app.css / app.jsx) --------------------
-WIDTH = 452
-PAD = 20
-GAP = 11
-RADIUS = 16
-ACCENT = (200, 155, 255)          # #c89bff
-BG = (18, 18, 23)                  # popover body
-CARD = (255, 255, 255, 0.05)       # fx/tool button fill
-CARD_BORDER = (255, 255, 255, 0.08)
-GREEN = (69, 224, 138)             # connection dot ok
-RED = (255, 97, 97)                # connection dot off
-
-# Top row: the seven members in their signature colors (+ initial text color).
-MEMBERS = [
-    ("RM", (43, 127, 255), (255, 255, 255)),
-    ("JIN", (255, 143, 200), (58, 16, 32)),
-    ("SUGA", (27, 27, 32), (255, 255, 255)),
-    ("J-HOPE", (255, 59, 59), (255, 255, 255)),
-    ("JIMIN", (255, 200, 61), (58, 44, 0)),
-    ("V", (54, 200, 113), (6, 33, 15)),
-    ("JK", (154, 108, 255), (255, 255, 255)),
-]
-
-# Two rows of general colors below the member row (full ROYGBIV spread).
-EXTRA_COLORS = [
-    (255, 77, 77), (255, 122, 26), (255, 176, 32), (255, 227, 77),
-    (182, 240, 60), (63, 214, 107), (45, 224, 192),
-    (51, 199, 255), (59, 130, 246), (108, 92, 231), (168, 85, 247),
-    (233, 79, 208), (255, 111, 165), (255, 255, 255),
-]
-
-FX_GROUPS = [
-    ("AMBIENT", ["Breath", "Candle", "Ice", "Color Cycle", "Rainbow", "Glow Cycle"]),
-    ("HIGH ENERGY", ["Blink", "Strobe", "Duo Fade", "Party", "Jungle"]),
-]
-
-DEFAULT_EFFECT_RGB = (154, 108, 255)
-DEFAULT_DUO_RGB = (255, 143, 200)
-
-
-def _ns(rgb, a=1.0):
-    return NSColor.colorWithSRGBRed_green_blue_alpha_(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a)
+DEFAULT_EFFECT_RGB = COLOR_PRESETS["Red"]
 
 
 def led_rgb(rgb):
@@ -116,9 +122,9 @@ def led_rgb(rgb):
     keep whites/blacks/grays neutral."""
     h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255)
     if s >= 0.25:
-        s = 1.0      # colorful pick → pure hue, no white contamination
+        s = 1.0  # colorful pick → pure hue, no white contamination
     elif s <= 0.12:
-        s = 0.0      # white / black / gray → keep neutral
+        s = 0.0  # white / black / gray → keep neutral
     r, g, b = colorsys.hsv_to_rgb(h, s, v)
     return (round(r * 255), round(g * 255), round(b * 255))
 
@@ -127,144 +133,14 @@ def _attr(text, size, color, bold=False, align="center"):
     para = NSMutableParagraphStyle.alloc().init()
     para.setAlignment_({"left": 0, "center": 1, "right": 2}[align])
     font = NSFont.boldSystemFontOfSize_(size) if bold else NSFont.systemFontOfSize_(size)
-    return NSAttributedString.alloc().initWithString_attributes_(text, {
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: color,
-        NSParagraphStyleAttributeName: para,
-    })
-
-
-class FlippedView(NSView):
-    def isFlipped(self):  # noqa: N802 (ObjC selector)
-        return True
-
-
-class FlatButton(NSButton):
-    """A button that draws ONLY a flat rounded fill + its attributed title.
-
-    macOS draws a glassy white bezel material under borderless NSButtons,
-    which bleeds white into colored swatches — so suppress the cell's drawing
-    entirely and paint the fill ourselves (solid colors, by hand)."""
-
-    def initWithFrame_(self, frame):  # noqa: N802
-        self = objc.super(FlatButton, self).initWithFrame_(frame)
-        if self is None:
-            return None
-        self.fill = None      # NSColor or None
-        self.radius = 10.0
-        self.setBordered_(False)
-        self.setTitle_("")
-        return self
-
-    def acceptsFirstMouse_(self, _event):  # noqa: N802
-        return True
-
-    @objc.python_method
-    def set_fill(self, color):
-        self.fill = color
-        self.setNeedsDisplay_(True)
-
-    def drawRect_(self, _rect):  # noqa: N802
-        b = self.bounds()
-        if self.fill is not None:
-            path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(b, self.radius, self.radius)
-            self.fill.setFill()
-            path.fill()
-            if self.cell().isHighlighted():
-                NSColor.colorWithSRGBRed_green_blue_alpha_(0, 0, 0, 0.25).setFill()
-                path.fill()
-        title = self.attributedTitle()
-        if title and title.length():
-            size = title.size()
-            title.drawInRect_(NSMakeRect(0, (b.size.height - size.height) / 2,
-                                         b.size.width, size.height))
-
-
-class FirstMouseSlider(NSSlider):
-    """NSSlider ignores the first click in a non-activating panel (unlike
-    NSButton, it doesn't accept 'first mouse'), leaving the knob inert. Accept
-    it so the slider tracks drags without the panel being key."""
-
-    def acceptsFirstMouse_(self, _event):  # noqa: N802
-        return True
-
-
-class WandView(NSView):
-    """The glowing hero wand: glass sphere on a dark handle, lit by the
-    current color, glow scaled by brightness (from the handoff's wand.jsx)."""
-
-    def initWithFrame_(self, frame):  # noqa: N802
-        self = objc.super(WandView, self).initWithFrame_(frame)
-        if self is None:
-            return None
-        self.rgb = (154, 108, 255)
-        self.glow = 1.0  # brightness 0..1; 0 = off
-        return self
-
-    @objc.python_method
-    def set_state(self, rgb, glow):
-        if (rgb, glow) != (self.rgb, self.glow):
-            self.rgb = rgb
-            self.glow = glow
-            self.setNeedsDisplay_(True)
-
-    def drawRect_(self, _rect):  # noqa: N802
-        b = self.bounds()
-        w, h = b.size.width, b.size.height
-        sphere = min(h * 0.72, w * 0.4)
-        cx = w / 2
-        sphere_cy = h - sphere / 2 - 2          # sphere at the top (y-up coords)
-        glow = max(0.06, self.glow)
-
-        # handle (below the sphere, slightly overlapped)
-        hw, hh = sphere * 0.30, sphere * 0.58
-        handle = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(cx - hw / 2, sphere_cy - sphere / 2 - hh + sphere * 0.10, hw, hh), 7, 7)
-        NSGradient.alloc().initWithColors_([
-            _ns((5, 5, 6)), _ns((74, 74, 82)), _ns((42, 42, 48)), _ns((5, 5, 6)),
-        ]).drawInBezierPath_angle_(handle, 0)
-        # glowing accent ring on the handle
-        ring = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(cx - hw * 0.28, sphere_cy - sphere / 2 + sphere * 0.02, hw * 0.56, 4), 2, 2)
-        _ns(self.rgb, 0.25 + glow * 0.7).setFill()
-        ring.fill()
-
-        def circle(cx_, cy_, d):
-            return NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(cx_ - d / 2, cy_ - d / 2, d, d))
-
-        # outer aura
-        aura = circle(cx, sphere_cy, sphere * 1.45)
-        NSGradient.alloc().initWithColors_([_ns(self.rgb, glow * 0.40), _ns(self.rgb, 0.0)]) \
-            .drawInBezierPath_relativeCenterPosition_(aura, (0, 0))
-        # glass sphere base
-        base = circle(cx, sphere_cy, sphere)
-        NSGradient.alloc().initWithColors_([_ns((34, 34, 41)), _ns((11, 11, 14))]) \
-            .drawInBezierPath_relativeCenterPosition_(base, (-0.25, 0.3))
-        # colored core
-        core = circle(cx, sphere_cy, sphere * 0.84)
-        NSGradient.alloc().initWithColors_([
-            _ns(self.rgb, min(1.0, 0.25 + glow * 0.9)), _ns(self.rgb, 0.0),
-        ]).drawInBezierPath_relativeCenterPosition_(core, (0, 0))
-        # emblem: soft bar + orb outline (original, abstract)
-        bar = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-            NSMakeRect(cx - sphere * 0.06, sphere_cy - sphere * 0.23, sphere * 0.12, sphere * 0.46),
-            sphere * 0.05, sphere * 0.05)
-        _ns((255, 255, 255), 0.35 + glow * 0.4).setFill()
-        bar.fill()
-        orb = circle(cx, sphere_cy, sphere * 0.26)
-        orb.setLineWidth_(2)
-        _ns((255, 255, 255), 0.3 + glow * 0.35).setStroke()
-        orb.stroke()
-        # gloss highlight
-        gloss = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(
-            cx - sphere * 0.34, sphere_cy + sphere * 0.13, sphere * 0.40, sphere * 0.27))
-        NSGradient.alloc().initWithColors_([_ns((255, 255, 255), 0.55), _ns((255, 255, 255), 0.0)]) \
-            .drawInBezierPath_relativeCenterPosition_(gloss, (0, 0.2))
-        # rim
-        rim = circle(cx, sphere_cy, sphere)
-        rim.setLineWidth_(1.5)
-        _ns((255, 255, 255), 0.10).setStroke()
-        rim.stroke()
+    return NSAttributedString.alloc().initWithString_attributes_(
+        text,
+        {
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: color,
+            NSParagraphStyleAttributeName: para,
+        },
+    )
 
 
 class PanelApp(NSObject):
@@ -277,16 +153,21 @@ class PanelApp(NSObject):
         self.settings = settings
         self.controller = WandController(settings)
         self.controller.start()
-        self._selected_rgb = None
-        self._recent_rgbs = []   # last two distinct picks (Duo Fade's pair)
-        self._swatches = []      # (button, rgb)
-        self._fx_buttons = {}    # label -> button
+        self._selected_rgb = DEFAULT_EFFECT_RGB
+        self._playback_timer = None
+        self._last_solid = None
+        self._swatches = []  # (button, rgb)
+        self._fx_buttons = {}  # label -> button
+        self._preview = None
+        self._preview_timer = None
         self._build_status_item()
         self._build_panel()
+        self.refresh_(None)
         self._server = None
         if settings.control_port:
             try:
                 from .server import ControlServer
+
                 self._server = ControlServer(self.controller, settings.control_port)
                 self._server.start()
             except OSError as e:
@@ -301,9 +182,24 @@ class PanelApp(NSObject):
     def _build_status_item(self):
         self._item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
         btn = self._item.button()
-        btn.setAttributedTitle_(_heart(False))
+        self._icons = [_attr(heart, 16, _ns((166, 115, 255))) for heart in ("♡", "♥")]
+        btn.setAttributedTitle_(self._icons[0])
+        btn.setToolTip_("ARMY LIGHT · Right-click for more options")
         btn.setTarget_(self)
-        btn.setAction_("togglePanel:")
+        btn.sendActionOn_(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
+        btn.setAction_("statusClicked:")
+
+    def statusClicked_(self, sender):
+        event = NSApplication.sharedApplication().currentEvent()
+        if event and (
+            event.type() == NSEventTypeRightMouseUp or event.modifierFlags() & NSEventModifierFlagControl
+        ):
+            self.end_preview()
+            self._tools.popUpMenuPositioningItem_atLocation_inView_(
+                None, (0, sender.bounds().size.height), sender
+            )
+        else:
+            self.togglePanel_(sender)
 
     @objc.python_method
     def _label(self, text, y, size=11, bold=False, color=None, x=PAD, w=None, align="left"):
@@ -314,46 +210,19 @@ class PanelApp(NSObject):
         return lbl
 
     @objc.python_method
-    def _card_button(self, frame, action, radius=10, tag=0):
-        b = FlatButton.alloc().initWithFrame_(frame)
+    def _button(self, frame, action, icon=None, radius=10, cls=FlatButton):
+        b = cls.alloc().initWithFrame_(frame)
         b.setTarget_(self)
         b.setAction_(action)
-        b.setTag_(tag)
         b.radius = radius
-        b.fill = _ns(CARD[:3], CARD[3])
-        b.setWantsLayer_(True)
-        layer = b.layer()
-        layer.setCornerRadius_(radius)
-        layer.setBorderWidth_(1)
-        layer.setBorderColor_(_ns(CARD_BORDER[:3], CARD_BORDER[3]).CGColor())
+        if icon:
+            b.icon = symbol(icon)
         self._content.addSubview_(b)
         return b
 
     @objc.python_method
-    def _section_label(self, text, y):
-        self._label(text, y, size=11, bold=True, color=_ns((255, 255, 255), 0.42))
-
-    @objc.python_method
     def _build_panel(self):
-        sw = (WIDTH - 2 * PAD - 6 * GAP) / 7  # swatch side, 7 columns
-
-        y = 18
-        header_y, y = y, y + 44
-        hero_y, y = y, y + 150
-        meta_y, y = y, y + 36
-        colors_lbl_y, y = y, y + 22
-        grid_y, y = y, y + 3 * sw + 2 * GAP + 14
-        fx_lbl_y, y = y, y + 22
-        amb_cap_y, y = y, y + 17
-        amb_y, y = y, y + 3 * 34 + 2 * 8 + 10
-        high_cap_y, y = y, y + 17
-        high_y, y = y, y + 3 * 34 + 2 * 8 + 12
-        bright_lbl_y, y = y, y + 20
-        slider_y, y = y, y + 28
-        bar_y, y = y, y + 1 + 12
-        tools_y, y = y, y + 36
-        height = y + PAD - 4
-
+        height = TIP + 448
         style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         self._panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, WIDTH, height), style, NSBackingStoreBuffered, False
@@ -365,88 +234,59 @@ class PanelApp(NSObject):
         self._panel.setBecomesKeyOnlyIfNeeded_(True)
         self._panel.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces)
 
-        self._content = FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, height))
-        self._content.setWantsLayer_(True)
-        layer = self._content.layer()
-        layer.setCornerRadius_(RADIUS)
-        layer.setBackgroundColor_(_ns(BG, 0.97).CGColor())
-        layer.setBorderWidth_(1)
-        layer.setBorderColor_(_ns((255, 255, 255), 0.08).CGColor())
-        self._panel.setContentView_(self._content)
+        # Retain full-size controls on very small screens. The viewport can
+        # shrink independently if the Dock or a display leaves too little space.
+        self._viewport = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, height))
+        self._viewport.setDrawsBackground_(False)
+        self._viewport.setAutohidesScrollers_(True)
+        self._panel.setContentView_(self._viewport)
+        self._content = PanelBackground.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, height))
+        self._viewport.setDocumentView_(self._content)
+        self._build_header()
+        self._build_colors()
+        self._build_effects()
+        self._build_tools()
 
-        # ===== header: brand mark + name + connection, ghost Reconnect =====
-        mark = NSView.alloc().initWithFrame_(NSMakeRect(PAD, header_y + 8, 12, 12))
-        mark.setWantsLayer_(True)
-        mark.layer().setBackgroundColor_(_ns(ACCENT).CGColor())
-        mark.layer().setCornerRadius_(6)
-        mark.layer().setShadowColor_(_ns(ACCENT).CGColor())
-        mark.layer().setShadowOpacity_(0.9)
-        mark.layer().setShadowRadius_(7)
-        mark.layer().setShadowOffset_((0, 0))
-        mark.layer().setMasksToBounds_(False)
-        self._content.addSubview_(mark)
-        self._label(APP_NAME, header_y - 2, size=16, bold=True, x=PAD + 23, w=220)
-        self._conn_dot = NSView.alloc().initWithFrame_(NSMakeRect(PAD + 23, header_y + 25, 7, 7))
-        self._conn_dot.setWantsLayer_(True)
-        self._conn_dot.layer().setCornerRadius_(3.5)
-        self._conn_dot.layer().setMasksToBounds_(False)
-        self._content.addSubview_(self._conn_dot)
-        self._status_label = self._label("Not connected", header_y + 19, size=11,
-                                         color=_ns((255, 255, 255), 0.5), x=PAD + 35, w=230)
-        self._connect_button = self._card_button(
-            NSMakeRect(WIDTH - PAD - 96, header_y + 4, 96, 30), "reconnectClicked:", radius=9)
-        self._connect_button.setAttributedTitle_(_attr("Reconnect", 12.5, _ns((255, 255, 255), 0.85)))
+    @objc.python_method
+    def _build_header(self):
+        self._label("💜", TIP + 14, size=32, x=12, w=49, align="center")
+        self._label(APP_NAME.upper(), TIP + 21, size=18, bold=True, x=65, w=139)
+        self._color_button = self._button(
+            NSMakeRect(212, TIP + 16, 35, 35), "togglePicker:", radius=17, cls=ColorButton
+        )
+        self._color_button.setToolTip_("Choose a custom color")
+        self._color_button.setAccessibilityLabel_("Color wheel")
+        self._power = self._button(
+            NSMakeRect(255, TIP + 16, 35, 35), "powerClicked:", icon="power", radius=17
+        )
+        self._power.active_outline = ACCENT
+        self._power.setAccessibilityLabel_("Toggle power")
+        self._power.setToolTip_("Turn on")
+        self._connect = self._button(
+            NSMakeRect(297, TIP + 16, 118, 35),
+            "reconnectClicked:",
+            icon="arrow.triangle.2.circlepath",
+            radius=17,
+            cls=ConnectButton,
+        )
+        self._connection_state = None
 
-        # ===== hero wand =====
-        self._wand = WandView.alloc().initWithFrame_(
-            NSMakeRect(WIDTH / 2 - 90, hero_y, 180, 150))
+    @objc.python_method
+    def _build_colors(self):
+        self._stage = PortraitStage.alloc().initWithFrame_(NSMakeRect(9, TIP + 68, 410, 176))
+        self._content.addSubview_(self._stage)
+        self._wand = WandView.alloc().initWithFrame_(NSMakeRect(47, TIP + 68, 190, 176))
         self._content.addSubview_(self._wand)
-        self._hero_state = self._label("Solid color", meta_y, size=14, bold=True, align="center")
-        self._hero_sub = self._label("100% brightness", meta_y + 19, size=11,
-                                     color=_ns((255, 255, 255), 0.42), align="center")
+        self._wheel = ColorWheel.alloc().initWithFrame_(NSMakeRect(250, TIP + 81, 150, 150))
+        self._wheel.setHidden_(True)
+        self._wheel.panel = self
+        self._wheel.rgb = self._selected_rgb
+        self._wheel.setToolTip_("Drag to preview a color. Release to apply.")
+        self._content.addSubview_(self._wheel)
 
-        # ===== colors: 3 x 7 grid (members on top) =====
-        self._section_label("COLORS", colors_lbl_y)
-        for i, (name, rgb, text_rgb) in enumerate(MEMBERS):
-            frame = NSMakeRect(PAD + i * (sw + GAP), grid_y, sw, sw)
-            b = self._card_button(frame, "colorClicked:", radius=9, tag=i)
-            b.fill = _ns(rgb)  # solid — FlatButton suppresses the white bezel
-            b.layer().setBorderColor_(_ns((255, 255, 255), 0.10).CGColor())
-            b.setAttributedTitle_(_attr(name, 9.5, _ns(text_rgb), bold=True))
-            b.setToolTip_(name)
-            self._swatches.append((b, rgb))
-        for i, rgb in enumerate(EXTRA_COLORS):
-            r, c = divmod(i + 7, 7)
-            frame = NSMakeRect(PAD + c * (sw + GAP), grid_y + r * (sw + GAP), sw, sw)
-            b = self._card_button(frame, "colorClicked:", radius=9, tag=i + 7)
-            b.fill = _ns(rgb)
-            b.layer().setBorderColor_(_ns((255, 255, 255), 0.07).CGColor())
-            self._swatches.append((b, rgb))
-
-        # ===== effects: grouped, with a Stop link =====
-        self._section_label("EFFECTS", fx_lbl_y)
-        stop = FlatButton.alloc().initWithFrame_(NSMakeRect(WIDTH - PAD - 50, fx_lbl_y - 3, 50, 20))
-        stop.setAttributedTitle_(_attr("Stop", 12, _ns(ACCENT), bold=True, align="right"))
-        stop.setTarget_(self)
-        stop.setAction_("stopClicked:")
-        self._content.addSubview_(stop)
-
-        half = (WIDTH - 2 * PAD - GAP) / 2
-        for cap_y, rows_y, (caption, labels) in ((amb_cap_y, amb_y, FX_GROUPS[0]),
-                                                 (high_cap_y, high_y, FX_GROUPS[1])):
-            self._label(caption, cap_y, size=10, color=_ns((255, 255, 255), 0.32))
-            for i, label in enumerate(labels):
-                r, c = divmod(i, 2)
-                frame = NSMakeRect(PAD + c * (half + GAP), rows_y + r * (34 + 8), half, 34)
-                b = self._card_button(frame, "effectClicked:", radius=10)
-                b.setAttributedTitle_(self._fx_title(label, False))
-                self._fx_buttons[label] = b
-
-        # ===== brightness =====
-        self._section_label("BRIGHTNESS", bright_lbl_y)
-        self._label("☀", slider_y + 4, size=10, color=_ns((255, 255, 255), 0.4), w=16)
-        self._slider = FirstMouseSlider.alloc().initWithFrame_(
-            NSMakeRect(PAD + 22, slider_y, WIDTH - 2 * PAD - 78, 22))
+        self._label("☀", TIP + 79, size=17, x=21, w=30, align="center")
+        self._slider = BrightnessSlider.alloc().initWithFrame_(NSMakeRect(24, TIP + 101, 24, 106))
+        self._slider.setAccessibilityLabel_("Brightness")
         self._slider.setMinValue_(0.05)
         self._slider.setMaxValue_(1.0)
         self._slider.setDoubleValue_(1.0)
@@ -454,90 +294,238 @@ class PanelApp(NSObject):
         self._slider.setTarget_(self)
         self._slider.setAction_("brightnessChanged:")
         self._content.addSubview_(self._slider)
-        self._label("☀", slider_y + 1, size=15, color=_ns((255, 255, 255), 0.55),
-                    x=WIDTH - PAD - 50, w=20)
-        self._bval = self._label("100", slider_y + 3, size=12, color=_ns((255, 255, 255), 0.5),
-                                 x=WIDTH - PAD - 30, w=30, align="right")
+        self._bval = self._label("", TIP + 210, size=12, x=9, w=54, align="center")
 
-        # ===== toolbar =====
-        bar = NSView.alloc().initWithFrame_(NSMakeRect(0, bar_y, WIDTH, 1))
-        bar.setWantsLayer_(True)
-        bar.layer().setBackgroundColor_(_ns((255, 255, 255), 0.05).CGColor())
-        self._content.addSubview_(bar)
-        quarter = (WIDTH - 2 * PAD - 3 * GAP) / 4
-        for i, (title, action) in enumerate([("Off", "offClicked:"), ("Log", "logClicked:"),
-                                             ("Config", "configClicked:"), ("Quit", "quitClicked:")]):
-            b = self._card_button(
-                NSMakeRect(PAD + i * (quarter + GAP), tools_y, quarter, 34), action)
-            b.setAttributedTitle_(_attr(title, 13, _ns((255, 255, 255), 0.85)))
+        gap = 4
+        side = (WIDTH - 2 * PAD - gap * (len(COLOR_PRESETS) - 1)) / len(COLOR_PRESETS)
+        for i, (name, rgb) in enumerate(COLOR_PRESETS.items()):
+            frame = NSMakeRect(PAD + i * (side + gap), TIP + 276 - side / 2, side, side)
+            b = self._button(frame, "colorClicked:", cls=PortraitButton)
+            b.setTag_(i)
+            b.set_portrait(f"{name.lower()}.png", rgb)
+            b.setToolTip_(name)
+            b.setAccessibilityLabel_(name)
+            self._swatches.append((b, rgb))
+        self._select(self._selected_rgb)
 
     @objc.python_method
-    def _fx_title(self, label, active):
-        dot = _ns(ACCENT) if active else _ns((255, 255, 255), 0.45)
-        para = NSMutableParagraphStyle.alloc().init()
-        para.setAlignment_(1)
-        from Foundation import NSMutableAttributedString
-        s = NSMutableAttributedString.alloc().init()
-        s.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
-            "● ", {NSFontAttributeName: NSFont.systemFontOfSize_(9),
-                   NSForegroundColorAttributeName: dot, NSParagraphStyleAttributeName: para}))
-        s.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
-            label, {NSFontAttributeName: NSFont.systemFontOfSize_(13),
-                    NSForegroundColorAttributeName: _ns((255, 255, 255), 0.95 if active else 0.88),
-                    NSParagraphStyleAttributeName: para}))
-        return s
+    def _build_effects(self):
+        for i, label in enumerate((*COLOR_MODES, *THEMES)):
+            icon = COLOR_MODES[label] if label in COLOR_MODES else THEMES[label][0]
+            row, col = divmod(i, 6)
+            frame = NSMakeRect(14 + 67 * col, TIP + 315 + 60 * row, 64, 56)
+            b = self._button(frame, "effectClicked:", icon=icon, radius=12, cls=EffectButton)
+            b.effect = label
+            b.icon_size = 21
+            if label in THEMES:
+                b.icon = symbol(icon, THEMES[label][1])
+            title = TILE_TITLES.get(label, label)
+            b.setAttributedTitle_(_attr(title, 12, _ns(WHITE)))
+            b.setAccessibilityLabel_(title)
+            self._fx_buttons[label] = b
+        self._tint_modes()
+
+    @objc.python_method
+    def _tint_modes(self):
+        # Lift the icon color so dark presets still read on the panel.
+        tint = tuple(round(channel * 0.56 + 112) for channel in self._selected_rgb)
+        for label, icon in COLOR_MODES.items():
+            button = self._fx_buttons[label]
+            button.tint_rgb = tint
+            button.icon = symbol(icon, tint)
+            button.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def _build_tools(self):
+        self._tools = NSMenu.alloc().initWithTitle_(APP_NAME)
+        for title, action in [
+            ("White light", "whiteClicked:"),
+            ("Log", "logClicked:"),
+            ("Config", "configClicked:"),
+            ("Quit", "quitClicked:"),
+        ]:
+            if title == "Quit":
+                self._tools.addItem_(NSMenuItem.separatorItem())
+            item = self._tools.addItemWithTitle_action_keyEquivalent_(title, action, "")
+            item.setTarget_(self)
+
+    @objc.python_method
+    def _effect_colors(self, label):
+        return (led_rgb(self._selected_rgb),) if label in COLOR_MODES else ()
+
+    @objc.python_method
+    def begin_preview(self, label):
+        self.end_preview()
+        self._preview = Preview(label, self._effect_colors(label), time.monotonic())
+        self.previewTick_(None)
+        if label == "Solid" or NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion():
+            return
+        self._preview_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            1 / 30, self, "previewTick:", None, True
+        )
+
+    def previewTick_(self, _timer):
+        rgb = self._preview.color(time.monotonic())
+        brightness = self.controller.brightness
+        self._wand.set_state(rgb, brightness)
+        rgb = tuple(round(channel * brightness) for channel in rgb)
+        button = self._fx_buttons[self._preview.label]
+        if button.preview_rgb != rgb:
+            button.preview_rgb = rgb
+            button.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def end_preview(self, label=None):
+        if not self._preview or (label and label != self._preview.label):
+            return
+        if self._preview_timer:
+            self._preview_timer.invalidate()
+            self._preview_timer = None
+        button = self._fx_buttons[self._preview.label]
+        button.preview_rgb = None
+        button.setNeedsDisplay_(True)
+        self._preview = None
+        self.refresh_(None)
+
+    @objc.python_method
+    def _sync_playback(self):
+        # Render hardware fades locally between the controller's packet writes.
+        # The fast timer only runs for a visible, animating panel.
+        animate = (
+            self._panel.isVisible()
+            and self.controller.connected
+            and self.controller.current_effect not in (None, "Strobe")
+            and not NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        )
+        if animate and self._playback_timer is None:
+            self._playback_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                1 / 30, self, "playbackTick:", None, True
+            )
+        elif not animate and self._playback_timer is not None:
+            self._playback_timer.invalidate()
+            self._playback_timer = None
+
+    def playbackTick_(self, _timer):
+        if self._preview or self._wheel.dragging:
+            return
+        c = self.controller
+        fade = c.output_fade
+        if self._playback_timer and fade:
+            self.show_pick(fade.at(time.monotonic()))
+        else:
+            self.show_pick(c.last_rgb or self._selected_rgb)
 
     # ---- actions (ObjC selectors) ---------------------------------------------
     def togglePanel_(self, _sender):  # noqa: N802
         if self._panel.isVisible():
+            self.end_preview()
+            self._show_picker(False)
             self._panel.orderOut_(None)
+            self._sync_playback()
             return
+        self._fit_panel()
+        self._panel.orderFrontRegardless()
+        self._sync_playback()
+
+    @objc.python_method
+    def _fit_panel(self):
         btn = self._item.button()
         rect = btn.window().convertRectToScreen_(btn.convertRect_toView_(btn.bounds(), None))
-        self._panel.setFrameTopLeftPoint_((rect.origin.x, rect.origin.y - 6))
-        self._panel.orderFrontRegardless()
+        screen = btn.window().screen() or NSScreen.mainScreen()
+        self._position_panel(rect, screen.visibleFrame())
+
+    @objc.python_method
+    def _position_panel(self, anchor, visible):
+        margin = 6
+        size = self._content.frame().size
+        w = min(size.width, visible.size.width - 2 * margin)
+        h = min(size.height, visible.size.height - 2 * margin)
+        left, bottom = visible.origin.x + margin, visible.origin.y + margin
+        right = visible.origin.x + visible.size.width - margin
+        top = visible.origin.y + visible.size.height - margin
+        x = min(max(left, anchor.origin.x + anchor.size.width / 2 - round(w * 0.59)), right - w)
+        y = max(bottom, min(top, anchor.origin.y - margin) - h)
+        self._content.tip_x = max(44, min(WIDTH - 44, anchor.origin.x + anchor.size.width / 2 - x))
+        self._content.setNeedsDisplay_(True)
+        self._viewport.setHasVerticalScroller_(h < size.height)
+        self._viewport.setHasHorizontalScroller_(w < size.width)
+        self._panel.setFrame_display_(NSMakeRect(x, y, w, h), True)
+        self._content.scrollPoint_((0, 0))
+
+    @objc.python_method
+    def _show_picker(self, visible):
+        self._wheel.setHidden_(not visible)
+        self._stage.picking = visible
+        self._stage.setNeedsDisplay_(True)
+        self._color_button.set_active(visible)
+        self._color_button.setToolTip_("Close color wheel" if visible else "Choose a custom color")
+
+    def togglePicker_(self, _sender):
+        self._show_picker(self._wheel.isHidden())
 
     def colorClicked_(self, sender):  # noqa: N802
-        rgb = self._swatches[sender.tag()][1]
+        self.pick_color(self._swatches[sender.tag()][1])
+
+    def whiteClicked_(self, _sender):
+        self.pick_color(WHITE)
+
+    @objc.python_method
+    def show_pick(self, rgb):
+        self._wand.set_state(rgb, self.controller.brightness)
+
+    @objc.python_method
+    def pick_color(self, rgb):
+        self._show_picker(False)
         self._select(rgb)
-        if rgb in self._recent_rgbs:
-            self._recent_rgbs.remove(rgb)
-        self._recent_rgbs.append(rgb)
-        del self._recent_rgbs[:-2]
-        self.controller.set_color(led_rgb(rgb))
+        active = self.controller.current_effect
+        if active in COLOR_MODES:
+            self.controller.start_effect(active, self._effect_colors(active))
+        else:
+            self.controller.set_color(led_rgb(rgb))
 
     def effectClicked_(self, sender):  # noqa: N802
-        label = next((lbl for lbl, b in self._fx_buttons.items() if b is sender), None)
-        if label is None:
-            return
-        if self.controller.current_effect == label:  # tap again to stop (design)
-            self.controller.stop_effect()
-            return
-        arity = EFFECTS[label].arity
-        if arity == 0:
-            colors = None
-        elif arity == 1:
-            colors = led_rgb(self._selected_rgb or DEFAULT_EFFECT_RGB)
+        label = sender.effect
+        self._show_picker(False)
+        self.end_preview()
+        if label == "Solid" or self.controller.current_effect == label:
+            self.controller.set_color(led_rgb(self._selected_rgb))
         else:
-            pair = list(self._recent_rgbs)
-            if len(pair) < 2:
-                base = pair[0] if pair else DEFAULT_EFFECT_RGB
-                other = DEFAULT_DUO_RGB if base != DEFAULT_DUO_RGB else DEFAULT_EFFECT_RGB
-                pair = [base, other]
-            colors = tuple(led_rgb(c) for c in pair)
-        self.controller.start_effect(label, colors)
+            self.controller.start_effect(label, self._effect_colors(label))
 
-    def stopClicked_(self, _sender):  # noqa: N802
-        self.controller.stop_effect()
+    def powerClicked_(self, _sender):
+        if self._is_on():
+            self.controller.set_color((0, 0, 0))
+        else:
+            self.pick_color(self._selected_rgb)
+
+    @objc.python_method
+    def _show_connection(self, connecting, connected=False, error=None):
+        state = (connecting, connected, error)
+        if state == self._connection_state:
+            return
+        self._connection_state = state
+        if connecting:
+            label, dot = "CONNECTING", (255, 195, 83)
+            hint = "Looking for the lightstick…"
+        elif connected:
+            label, dot = "CONNECTED", GREEN
+            hint = "Connected. Click to reconnect."
+        else:
+            label, dot = "CONNECT", RED if error else None
+            hint = f"{error}. Click to retry." if error else "Scan for the lightstick and connect"
+
+        button = self._connect
+        button.setEnabled_(not connecting)
+        button.indicator = dot
+        button.fill = _ns(dot, 0.12) if dot else _ns(WHITE, 0.07)
+        button.setAttributedTitle_(_attr(label, 11, _ns(dot or WHITE), bold=True))
+        button.setAccessibilityLabel_(label.capitalize())
+        button.setToolTip_(hint)
+        button.setNeedsDisplay_(True)
 
     def reconnectClicked_(self, _sender):  # noqa: N802
-        self._status_label.setAttributedStringValue_(
-            _attr("Scanning…", 11, _ns((255, 255, 255), 0.5), align="left"))
+        self._show_connection(connecting=True)
         self.controller.reconnect()
-
-    def offClicked_(self, _sender):  # noqa: N802
-        self._select(None)
-        self.controller.set_color((0, 0, 0))
 
     def logClicked_(self, _sender):  # noqa: N802
         subprocess.run(["open", str(config.log_path())], check=False)
@@ -554,64 +542,59 @@ class PanelApp(NSObject):
 
     def brightnessChanged_(self, sender):  # noqa: N802
         value = float(sender.doubleValue())
-        self._bval.setAttributedStringValue_(
-            _attr(str(round(value * 100)), 12, _ns((255, 255, 255), 0.5), align="right"))
+        self._show_brightness(value)
+        self._wand.set_state(self._wand.rgb, value)
         self.controller.set_brightness(value)
 
-    def refresh_(self, _timer):  # noqa: N802
+    @objc.python_method
+    def _show_brightness(self, value):
+        self._bval.setAttributedStringValue_(_attr(f"{round(value * 100)}%", 12, _ns(WHITE), align="center"))
+
+    @objc.python_method
+    def _is_on(self):
         c = self.controller
-        if c.connected:
-            status, dot = "Connected · BTS v4", GREEN
-        elif c.last_error:
-            status, dot = c.last_error, RED
-        else:
-            status, dot = "Not connected — pick a color", RED
-        # Solid purple heart while the light is on; outline when off/disconnected.
-        # (During effects last_rgb passes through black, so an active effect
-        # counts as "on" regardless of the current step.)
-        lit = c.connected and (c.current_effect is not None
-                               or (c.last_rgb is not None and c.last_rgb != (0, 0, 0)))
-        self._item.button().setAttributedTitle_(_heart(lit))
-        self._status_label.setAttributedStringValue_(
-            _attr(status, 11, _ns((255, 255, 255), 0.5), align="left"))
-        dl = self._conn_dot.layer()
-        dl.setBackgroundColor_(_ns(dot).CGColor())
-        dl.setShadowColor_(_ns(dot).CGColor())
-        dl.setShadowOpacity_(0.9)
-        dl.setShadowRadius_(5)
-        dl.setShadowOffset_((0, 0))
+        return c.current_effect is not None or c.last_rgb not in (None, (0, 0, 0))
 
-        # hero wand + meta
-        rgb = c.last_rgb or (154, 108, 255)
-        off = c.last_rgb == (0, 0, 0)
-        self._wand.set_state(rgb if not off else (20, 20, 24), 0.0 if off else c.brightness)
-        state = "Off" if off else (c.current_effect or "Solid color")
-        self._hero_state.setAttributedStringValue_(_attr(state, 14, _ns((242, 242, 245)), bold=True))
-        self._hero_sub.setAttributedStringValue_(_attr(
-            f"{round(c.brightness * 100)}% brightness", 11, _ns((255, 255, 255), 0.42)))
+    def refresh_(self, _timer):
+        c = self.controller
+        on = self._is_on()
+        self._item.button().setAttributedTitle_(self._icons[int(c.connected and on)])
+        if self._power.active != on:
+            self._power.fill = _ns((119, 64, 225)) if on else _ns(WHITE, 0.07)
+            self._power.setToolTip_("Turn off" if on else "Turn on")
+            self._power.set_active(on)
+        self._show_connection(c.connecting, c.connected, c.last_error)
+        # A solid color may also have come from a Shortcut or Stream Deck.
+        if not c.current_effect and not self._wheel.dragging and not self._preview:
+            if c.last_rgb and c.last_rgb != (0, 0, 0) and c.last_rgb != self._last_solid:
+                self._last_solid = c.last_rgb
+                if c.last_rgb != led_rgb(self._selected_rgb):
+                    preset = next((rgb for rgb in COLOR_PRESETS.values() if led_rgb(rgb) == c.last_rgb), None)
+                    self._select(preset or c.last_rgb)
+        self._sync_playback()
+        self.playbackTick_(None)
+        self._show_brightness(c.brightness)
+        if not self._slider.cell().isHighlighted():
+            self._slider.setDoubleValue_(c.brightness)
+        for label, button in self._fx_buttons.items():
+            active = label == (c.current_effect or "Solid")
+            if button.active != active:
+                button.set_active(active)
 
-        # effect button states
-        for label, b in self._fx_buttons.items():
-            active = c.current_effect == label
-            b.setAttributedTitle_(self._fx_title(label, active))
-            border = _ns(ACCENT, 0.9) if active else _ns(CARD_BORDER[:3], CARD_BORDER[3])
-            b.layer().setBorderColor_(border.CGColor())
-            b.set_fill(_ns((255, 255, 255), 0.08 if active else CARD[3]))
-
-    # ---- helpers ---------------------------------------------------------------
     @objc.python_method
     def _select(self, rgb):
         self._selected_rgb = rgb
-        for b, srgb in self._swatches:
-            selected = rgb is not None and srgb == rgb
-            layer = b.layer()
-            layer.setBorderWidth_(2 if selected else 1)
-            layer.setBorderColor_((_ns(ACCENT) if selected else _ns((255, 255, 255), 0.08)).CGColor())
-            layer.setMasksToBounds_(False)
-            layer.setShadowColor_(_ns(srgb).CGColor())
-            layer.setShadowOpacity_(0.8 if selected else 0.0)
-            layer.setShadowRadius_(7)
-            layer.setShadowOffset_((0, 0))
+        if self._fx_buttons:
+            self._tint_modes()
+        self._color_button.rgb = rgb
+        self._color_button.setNeedsDisplay_(True)
+        self._wheel.rgb = rgb
+        self._wheel.setNeedsDisplay_(True)
+        self.show_pick(rgb)
+        for button, swatch in self._swatches:
+            button.set_active(rgb == swatch, swatch)
+            if rgb == swatch:
+                self._stage.set_portrait(button.portrait)
 
 
 def run(settings: config.Settings) -> None:
@@ -620,4 +603,6 @@ def run(settings: config.Settings) -> None:
     app.setActivationPolicy_(1)  # accessory: no Dock icon
     delegate = PanelApp.alloc().initWithSettings_(settings)
     assert delegate is not None
+    if "--show-panel" in sys.argv:
+        delegate.performSelector_withObject_afterDelay_("togglePanel:", None, 0.25)
     app.run()

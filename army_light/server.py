@@ -46,6 +46,10 @@ def _color(text: str):
 
 def _effect_label(text: str) -> str:
     t = unquote(text).strip().lower().replace("-", " ").replace("_", " ")
+    if t == "shimmer":  # Preserve shortcuts created before the rename.
+        return "Flicker"
+    if t == "cycle":
+        return "Color Cycle"
     for label in effects.EFFECTS:
         if label.lower() == t:
             return label

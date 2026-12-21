@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 
 from bleak import BleakClient, BleakScanner
 
@@ -40,9 +41,11 @@ class WandController:
         # UI-readable status (read from the menu's refresh timer; no cross-thread
         # UI calls needed). Written only from the loop thread.
         self.connected: bool = False
+        self.connecting: bool = False
         self.last_error: str | None = None
         self.last_rgb: tuple[int, int, int] | None = None
         self.current_effect: str | None = None
+        self.output_fade: effects.Fade | None = None
         self.brightness: float = 1.0  # software scaling — the wand has no register
 
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -141,6 +144,11 @@ class WandController:
         log.warning("Wand not found. Is it on, in Bluetooth mode, and unpaired from the phone?")
         return None
 
+    def _link_lost(self, client: BleakClient) -> None:
+        # A late callback from the initial latch must not clear a newer link.
+        if client is self.client:
+            self.connected = False
+
     async def _connect(self) -> bool:
         if self.client and self.client.is_connected:
             return True
@@ -148,7 +156,9 @@ class WandController:
         if not addr:
             self.last_error = "Wand not found"
             return False
-        self.client = BleakClient(addr, timeout=self.settings.connect_timeout)
+        self.client = BleakClient(
+            addr, timeout=self.settings.connect_timeout, disconnected_callback=self._link_lost
+        )
         try:
             await self.client.connect()
         except Exception as e:
@@ -205,6 +215,14 @@ class WandController:
         the link, and reconnect. After that, ff01 writes apply instantly."""
         if self.client and self.client.is_connected:
             return True
+        self.connected = False
+        self.connecting = True
+        try:
+            return await self._open_link(rgb, transition)
+        finally:
+            self.connecting = False
+
+    async def _open_link(self, rgb: tuple[int, int, int], transition: int) -> bool:
         if not await self._connect():
             return False
         if not self.settings.commit_char_uuid:
@@ -227,6 +245,12 @@ class WandController:
             return False
         try:
             await self._write(self._packet_for(rgb, transition))
+            # Mirror successful writes only. Take a snapshot so the main
+            # thread can render intermediate colors without extra BLE traffic.
+            now = time.monotonic()
+            start = self.output_fade.at(now) if self.output_fade else rgb
+            fade = transition if self.settings.packet_format == "bts_v4" else 0
+            self.output_fade = effects.Fade(start, rgb, now, fade)
             self.last_rgb = rgb
             self.last_error = None
             return True
@@ -284,7 +308,12 @@ class WandController:
 
     async def _start_effect(self, label: str, colors=None) -> None:
         self._cancel_effect()
-        steps = effects.EFFECTS[label].steps(*self._effect_args(label, colors))
+        effect = effects.EFFECTS[label]
+        args = self._effect_args(label, colors)
+        if effect.arity and not args:
+            base = self.last_rgb if self.last_rgb and self.last_rgb != effects.OFF else (130, 60, 255)
+            args = (base, (255, 40, 150))[:effect.arity]
+        steps = effect.steps(*args)
         self._effect_task = asyncio.ensure_future(self._run_effect(steps))
         self.current_effect = label
         log.info("Effect started: %s %s", label, colors if colors else "")

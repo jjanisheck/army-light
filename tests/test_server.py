@@ -102,3 +102,19 @@ def test_unknown_paths_and_bad_values_are_4xx(remote):
             get(f"{base}{path}")
         assert e.value.code in (400, 404)
     assert ctl.calls == []
+
+
+
+def test_cycle_short_name_preserves_the_existing_remote_command(remote):
+    ctl, base = remote
+    for name in ("cycle", "color-cycle"):
+        assert get(f"{base}/effect/{name}")[1]["effect"] == "Color Cycle"
+    assert ctl.calls == [("start_effect", "Color Cycle", None)] * 2
+
+
+
+def test_flicker_preserves_older_shortcuts(remote):
+    ctl, base = remote
+    for name in ("flicker", "shimmer"):
+        assert get(f"{base}/effect/{name}?color=blue")[1]["effect"] == "Flicker"
+    assert ctl.calls == [("start_effect", "Flicker", (0, 0, 255))] * 2

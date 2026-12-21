@@ -32,12 +32,14 @@ build = ["py2app>=0.28", "setuptools>=68,<81"]
 army-light = "army_light.cli:main"
 
 [project.urls]
-# TODO: update once published
-Homepage = "https://github.com/USERNAME/army-light"
-Repository = "https://github.com/USERNAME/army-light"
+Homepage = "https://github.com/jjanisheck/army-light"
+Repository = "https://github.com/jjanisheck/army-light"
 
 [tool.setuptools]
 packages = ["army_light"]
+
+[tool.setuptools.package-data]
+army_light = ["portraits/*.png", "stage.png"]
 
 [tool.ruff]
 line-length = 110

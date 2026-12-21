@@ -26,6 +26,27 @@ Step = tuple[RGB, int, float]
 OFF: RGB = (0, 0, 0)
 
 
+@dataclass(frozen=True)
+class Fade:
+    """One V4 color transition, shared by hover and live playback displays."""
+
+    start: RGB
+    target: RGB
+    begin: float
+    transition: int
+
+    def at(self, now: float) -> RGB:
+        elapsed = max(0.0, now - self.begin)
+        if elapsed >= self.transition / 100:
+            return self.target
+        fraction = elapsed * 100 / self.transition
+        return tuple(round(x + (y - x) * fraction) for x, y in zip(self.start, self.target))
+
+
+def _intensity(rgb: RGB, level: float) -> RGB:
+    return tuple(round(channel * level) for channel in rgb)
+
+
 def _hsv(h: float, s: float = 1.0, v: float = 1.0) -> RGB:
     r, g, b = colorsys.hsv_to_rgb(h % 1.0, s, v)
     return (round(r * 255), round(g * 255), round(b * 255))
@@ -44,6 +65,15 @@ def breath(rgb: RGB) -> Iterator[Step]:
     while True:
         yield (rgb, 120, 1.3)
         yield (OFF, 120, 1.3)
+
+
+def pulse(rgb: RGB) -> Iterator[Step]:
+    """A double heartbeat with a weaker echo and a long tail."""
+    while True:
+        yield (rgb, 7, 0.14)
+        yield (_intensity(rgb, 0.25), 12, 0.17)
+        yield (_intensity(rgb, 0.82), 8, 0.13)
+        yield (_intensity(rgb, 0.08), 44, 0.73)
 
 
 def strobe(rgb: RGB) -> Iterator[Step]:
@@ -70,12 +100,19 @@ def cycle(steps: int = 24) -> Iterator[Step]:
 
 
 def candle() -> Iterator[Step]:
-    """Warm amber base with gentle random flickers."""
+    """Dancing gold flame with a deeper orange dip between gusts."""
     while True:
-        v = random.uniform(0.55, 1.0)               # flicker brightness
-        h = random.uniform(0.085, 0.11)             # amber hue jitter
-        rgb = _hsv(h, 1.0, v)
-        yield (rgb, random.randint(5, 25), random.uniform(0.1, 0.45))
+        for _ in range(random.randint(4, 8)):
+            warmth = random.uniform(0.066, 0.12)
+            yield (_hsv(warmth, 1.0, random.uniform(0.68, 1)), 9, random.uniform(0.12, 0.26))
+        yield ((112, 28, 0), 19, 0.24)
+        yield ((255, 156, 12), 8, 0.20)
+
+
+def flicker(rgb: RGB) -> Iterator[Step]:
+    """Follow Candle's brightness, dips and timing while holding the chosen hue."""
+    for flame, transition, delay in candle():
+        yield (_intensity(rgb, max(flame) / 255), transition, delay)
 
 
 # The classic seven, in order.
@@ -130,37 +167,41 @@ ICE_COLORS: list[RGB] = [
 
 
 def jungle() -> Iterator[Step]:
-    """Organic rainforest drift — slow green fades with warm sunlit flutters."""
+    """Long green canopy fades punctuated by two flashes of sunlight."""
     while True:
-        rgb = random.choice(JUNGLE_COLORS)
-        if random.random() < 0.2:                 # quick flutter (bird/leaf)
-            yield (rgb, 10, random.uniform(0.2, 0.5))
-        else:                                     # slow canopy drift
-            t = random.randint(80, 180)
-            yield (rgb, t, t / 100.0 + random.uniform(0.2, 1.0))
+        for i in (0, 3, 6, 1, 2):
+            yield (JUNGLE_COLORS[i], 115, 1.25)
+        yield (JUNGLE_COLORS[4], 12, 0.23)
+        yield (JUNGLE_COLORS[1], 24, 0.35)
+        yield (JUNGLE_COLORS[5], 15, 0.27)
 
 
 def ice() -> Iterator[Step]:
-    """Cold crystalline shimmer with a guaranteed white sparkle every few steps."""
-    since_sparkle = 0
+    """Build from deep blue into frost, then sparkle and recede."""
     while True:
-        if since_sparkle >= 5 or (since_sparkle > 1 and random.random() < 0.15):
-            since_sparkle = 0
-            yield ((255, 255, 255), 0, 0.25)      # sharp glint
-        else:
-            since_sparkle += 1
-            rgb = random.choice([c for c in ICE_COLORS if c != (255, 255, 255)])
-            t = random.randint(60, 150)
-            yield (rgb, t, t / 100.0 + random.uniform(0.2, 0.8))
+        for i, fade, delay in [(4, 80, 0.9), (2, 65, 0.72), (0, 55, 0.65),
+                               (5, 0, 0.18), (1, 19, 0.32), (3, 8, 0.22), (1, 95, 1.2)]:
+            yield (ICE_COLORS[i], fade, delay)
+
+
+def aurora() -> Iterator[Step]:
+    """Waves of mint, teal and violet that rise out of a dark blue base."""
+    while True:
+        yield ((0, 246, 154), 145, 1.55)
+        yield ((0, 86, 133), 105, 1.1)
+        yield ((86, 20, 243), 155, 1.65)
+        yield ((220, 60, 255), 85, 0.95)
+        yield ((19, 6, 70), 145, 1.55)
+        yield ((0, 180, 196), 95, 1.0)
 
 
 def party() -> Iterator[Step]:
-    """Random saturated colors at a beat-ish pace — mostly hard cuts, some fades."""
+    """Syncopated saturated jumps, with a smooth sweep on the fourth beat."""
     hue = random.random()
     while True:
-        hue = (hue + random.uniform(0.15, 0.6)) % 1.0  # always a visible jump
-        transition = 0 if random.random() < 0.7 else 40
-        yield (_hsv(hue), transition, 0.45)
+        for transition, delay in [(0, 0.36), (0, 0.18), (0, 0.18), (32, 0.48)]:
+            hue = (hue + random.uniform(0.22, 0.58)) % 1.0
+            yield (_hsv(hue), transition, delay)
 
 
 @dataclass(frozen=True)
@@ -169,7 +210,7 @@ class Effect:
     arity: int  # how many colors the effect takes (0, 1, or 2)
 
 
-# Menu order. Labels are what the UI shows and what the controller reports.
+# Stable controller and remote names. The Mac panel chooses its own subset and order.
 EFFECTS: dict[str, Effect] = {
     "Blink": Effect(blink, arity=1),
     "Breath": Effect(breath, arity=1),
@@ -182,4 +223,7 @@ EFFECTS: dict[str, Effect] = {
     "Party": Effect(party, arity=0),
     "Jungle": Effect(jungle, arity=0),
     "Ice": Effect(ice, arity=0),
+    "Pulse": Effect(pulse, arity=1),
+    "Flicker": Effect(flicker, arity=1),
+    "Aurora": Effect(aurora, arity=0),
 }

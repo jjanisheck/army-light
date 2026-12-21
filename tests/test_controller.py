@@ -153,6 +153,7 @@ def test_reconnect_drops_link_and_forces_fresh_resolution():
         connect_addresses = []
 
         async def fake_connect():
+            assert ctl.connecting
             connect_addresses.append(ctl.address)
             ctl.client = fake
             ctl.connected = True
@@ -162,8 +163,29 @@ def test_reconnect_drops_link_and_forces_fresh_resolution():
         await ctl._reconnect()
         # Old link dropped, cached address cleared BEFORE any reconnect, so
         # every connect attempt (incl. the latch's) re-scans.
-        assert connect_addresses and all(a == "" for a in connect_addresses)
+        assert connect_addresses == ["", ""]
+        assert ctl.connected and not ctl.connecting
+
+        ctl._link_lost(FakeClient())  # delayed callback from a previous link
         assert ctl.connected
+        ctl._link_lost(fake)
+        assert not ctl.connected
+
+    asyncio.run(main())
+
+
+def test_failed_scan_leaves_connect_button_ready_to_retry():
+    async def main():
+        ctl = WandController(Settings())
+
+        async def no_device():
+            assert ctl.connecting
+            return None
+
+        ctl._resolve = no_device
+        await ctl._reconnect()
+        assert not ctl.connecting and not ctl.connected
+        assert ctl.last_error == "Wand not found"
 
     asyncio.run(main())
 
@@ -179,5 +201,28 @@ def test_set_color_cancels_running_effect():
         await ctl._set_color((0, 255, 0))
         assert ctl.current_effect is None
         assert ctl._effect_task is None or ctl._effect_task.cancelled()
+
+    asyncio.run(main())
+
+
+
+def test_selected_color_effects_send_one_shared_v4_fade_per_step():
+    s = Settings()
+    rgb = (80, 0, 255)
+
+    async def main():
+        ctl, fake = _wired_controller(s)
+        await ctl._set_color(rgb)
+        fake.writes.clear()
+        await ctl._start_effect("Pulse")
+        await asyncio.sleep(0)
+        ctl._cancel_effect()
+        assert fake.writes == [(s.color_char_uuid, packets.bts_v4(*rgb, transition=7), True)]
+        await ctl._apply((20, 0, 64), 12)
+        fade = ctl.output_fade
+        assert fade.at(fade.begin) == rgb
+        assert fade.at(fade.begin + 0.06) in [(50, 0, 159), (50, 0, 160)]
+        assert fade.at(fade.begin + 0.13) == (20, 0, 64)
+        assert len(fake.writes) == 2
 
     asyncio.run(main())
