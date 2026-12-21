@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "army-light"
-version = "0.2.0"
+version = "0.4.0"
 description = "Control a BTS ARMY Bomb lightstick from the macOS menu bar over Bluetooth LE."
 readme = "README.md"
 requires-python = ">=3.9"

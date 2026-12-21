@@ -2,7 +2,7 @@
 
 import os
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 APP_NAME = "ARMY Light"
 APP_DIR_NAME = "ArmyLight"
